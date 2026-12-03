@@ -928,16 +928,15 @@ class QtOrganizerUI:
                 try:
                     with timed_operation("icon.shell_lookup"):
                         path, _size = key
-                        source, index = self.url_icon_source(path) if Path(path).suffix.lower() == ".url" else (None, 0)
+                        suffix = Path(path).suffix.lower()
+                        if suffix == ".url":
+                            source, index = self.url_icon_source(path)
+                        elif suffix == ".lnk":
+                            source, index = self.shortcut_icon_source(path)
+                        else:
+                            source, index = None, 0
                         if source:
-                            source = os.path.expandvars(source)
-                            image = QImage(source)
-                            if image.isNull():
-                                import win32gui as gui
-                                large, small = gui.ExtractIconEx(source, index, 1)
-                                handle = large[0] if large else small[0] if small else None
-                                for extra in small if large else []:
-                                    gui.DestroyIcon(extra)
+                            image = self.icon_image_from_source(source, index)
                         if image.isNull() and handle is None:
                             handle = shell.SHGetFileInfo(path, 0, shellcon.SHGFI_ICON | shellcon.SHGFI_LARGEICON)[1][0]
                         if image.isNull() and handle:
@@ -975,17 +974,20 @@ class QtOrganizerUI:
     def shell_icon(self, path: str) -> QIcon:
         """Resolve the visible icon for any desktop entry.
 
-        .url Internet shortcuts carry their icon in the file itself
-        (IconFile/IconIndex) and Qt's QFileIconProvider does not read them,
-        which used to render every game URL as a blank white document icon.
+        Internet shortcuts carry icon metadata in the shortcut itself, which
+        Qt's QFileIconProvider does not read and may render as a blank document.
         """
         suffix = Path(path).suffix.lower()
         if suffix == ".url":
             source, index = self.url_icon_source(path)
-            if source:
-                icon = self.icon_from_source(source, index)
-                if not icon.isNull():
-                    return icon
+        elif suffix == ".lnk":
+            source, index = self.shortcut_icon_source(path)
+        else:
+            source, index = None, 0
+        if source:
+            icon = self.icon_from_source(source, index)
+            if not icon.isNull():
+                return icon
         return self.icon_provider.icon(QFileInfo(path))
 
     def icon_from_source(self, source: str, index: int) -> QIcon:
@@ -995,10 +997,69 @@ class QtOrganizerUI:
             icon = QIcon(str(direct))
             if not icon.isNull():
                 return icon
-        # Executables/DLLs: let the shell hand out the icon at the stored
-        # index; QFileInfo-based lookup is index-agnostic but still better
-        # than the blank document glyph.
+        image = self.icon_image_from_source(source, index)
+        if not image.isNull():
+            return QIcon(QPixmap.fromImage(image))
         return self.icon_provider.icon(QFileInfo(source))
+
+    @staticmethod
+    def icon_image_from_source(source: str, index: int) -> QImage:
+        """Load an icon file or an indexed Windows executable/DLL icon."""
+        source = os.path.expandvars(source.strip().strip('"'))
+        image = QImage(source)
+        if not image.isNull():
+            return image
+        try:
+            import win32gui
+            import win32con
+            if Path(source).suffix.lower() == ".ico":
+                icon_handle = win32gui.LoadImage(
+                    0, source, win32con.IMAGE_ICON, 0, 0, win32con.LR_LOADFROMFILE
+                )
+                if icon_handle:
+                    try:
+                        return QImage.fromHICON(icon_handle).copy()
+                    finally:
+                        win32gui.DestroyIcon(icon_handle)
+            large, small = win32gui.ExtractIconEx(source, index, 1)
+            handles = list(dict.fromkeys([*large, *small]))
+            selected = large[0] if large else small[0] if small else None
+            if not selected:
+                return QImage()
+            return QImage.fromHICON(selected).copy()
+        except Exception:
+            return QImage()
+        finally:
+            for handle in locals().get("handles", []):
+                try:
+                    win32gui.DestroyIcon(handle)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def parse_icon_location(value: str | None) -> tuple[str | None, int]:
+        """Split a Shell IconLocation into an environment-expanded path/index."""
+        raw = str(value or "").strip()
+        if not raw:
+            return None, 0
+        match = re.match(r"^(.*),\s*(-?\d+)\s*$", raw)
+        if match:
+            source, index = match.group(1), int(match.group(2))
+        else:
+            source, index = raw, 0
+        source = os.path.expandvars(source.strip().strip('"'))
+        return (source or None), index
+
+    @staticmethod
+    def shortcut_icon_source(path: str) -> tuple[str | None, int]:
+        """Read the icon location stored in a Windows .lnk without launching it."""
+        try:
+            from win32com.client import Dispatch
+            shortcut = Dispatch("WScript.Shell").CreateShortcut(path)
+            return QtOrganizerUI.parse_icon_location(shortcut.IconLocation)
+        except Exception:
+            logger.debug("icon.shortcut_lookup.failed path=%s", path, exc_info=True)
+            return None, 0
 
     @staticmethod
     def url_icon_source(path: str) -> tuple[str | None, int]:
