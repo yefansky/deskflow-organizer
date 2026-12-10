@@ -1,8 +1,14 @@
 """Shortcut icon source resolution and indexed Windows resource extraction."""
 import os
+import queue
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+
+from PySide6.QtGui import QImage
 
 from qt_desktop import QtOrganizerUI
 
@@ -50,6 +56,36 @@ class ShortcutIconResolutionTests(unittest.TestCase):
         self.assertGreater(ico_image.width(), 0)
         self.assertFalse(system_image.isNull())
         self.assertGreater(system_image.width(), 0)
+
+    def test_ico_uses_requested_size(self):
+        project_ico = Path(__file__).resolve().parents[1] / "assets" / "deskflow-icon-v1.ico"
+        image = QtOrganizerUI.icon_image_from_source(str(project_ico), 0, 48)
+        self.assertEqual((image.width(), image.height()), (48, 48))
+
+    def test_worker_scales_small_images_and_preserves_aspect_ratio(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = str(Path(temp_dir) / "wide.png")
+            image = QImage(16, 8, QImage.Format.Format_ARGB32)
+            image.fill(0xff336699)
+            self.assertTrue(image.save(source))
+            worker = SimpleNamespace(
+                _icon_stop=threading.Event(), _icon_requests=queue.Queue(),
+                _icon_results=queue.Queue(),
+                shortcut_icon_source=lambda path: (source, 0),
+                icon_image_from_source=QtOrganizerUI.icon_image_from_source,
+            )
+            thread = threading.Thread(target=QtOrganizerUI._load_icons, args=(worker,))
+            thread.start()
+            try:
+                worker._icon_requests.put((("sample.lnk", 40), 0, time.perf_counter()))
+                key, version, result, _ = worker._icon_results.get(timeout=5)
+                self.assertEqual(key, ("sample.lnk", 40))
+                self.assertEqual((result.width(), result.height()), (40, 20))
+                self.assertEqual(result.pixelColor(0, 0).name(), "#336699")
+            finally:
+                worker._icon_stop.set()
+                thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":
