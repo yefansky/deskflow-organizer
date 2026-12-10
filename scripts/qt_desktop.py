@@ -927,7 +927,7 @@ class QtOrganizerUI:
                 image = QImage()
                 try:
                     with timed_operation("icon.shell_lookup"):
-                        path, _size = key
+                        path, size = key
                         suffix = Path(path).suffix.lower()
                         if suffix == ".url":
                             source, index = self.url_icon_source(path)
@@ -936,11 +936,14 @@ class QtOrganizerUI:
                         else:
                             source, index = None, 0
                         if source:
-                            image = self.icon_image_from_source(source, index)
+                            image = self.icon_image_from_source(source, index, size)
                         if image.isNull() and handle is None:
                             handle = shell.SHGetFileInfo(path, 0, shellcon.SHGFI_ICON | shellcon.SHGFI_LARGEICON)[1][0]
                         if image.isNull() and handle:
                             image = QImage.fromHICON(handle).copy()
+                        if not image.isNull():
+                            image = image.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                                                 Qt.TransformationMode.SmoothTransformation)
                 except Exception:
                     logger.exception("icon.shell_lookup.failed")
                 finally:
@@ -1003,24 +1006,24 @@ class QtOrganizerUI:
         return self.icon_provider.icon(QFileInfo(source))
 
     @staticmethod
-    def icon_image_from_source(source: str, index: int) -> QImage:
+    def icon_image_from_source(source: str, index: int, size: int = 0) -> QImage:
         """Load an icon file or an indexed Windows executable/DLL icon."""
         source = os.path.expandvars(source.strip().strip('"'))
-        image = QImage(source)
-        if not image.isNull():
-            return image
         try:
             import win32gui
             import win32con
             if Path(source).suffix.lower() == ".ico":
                 icon_handle = win32gui.LoadImage(
-                    0, source, win32con.IMAGE_ICON, 0, 0, win32con.LR_LOADFROMFILE
+                    0, source, win32con.IMAGE_ICON, size, size, win32con.LR_LOADFROMFILE
                 )
                 if icon_handle:
                     try:
                         return QImage.fromHICON(icon_handle).copy()
                     finally:
                         win32gui.DestroyIcon(icon_handle)
+            image = QImage(source)
+            if not image.isNull():
+                return image
             large, small = win32gui.ExtractIconEx(source, index, 1)
             handles = list(dict.fromkeys([*large, *small]))
             selected = large[0] if large else small[0] if small else None
