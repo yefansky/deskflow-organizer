@@ -10,7 +10,7 @@ import pystray
 from pystray._util import win32 as tray_win32
 from PIL import Image, ImageDraw, ImageTk
 from win32com.client import Dispatch
-import win32api, win32con, win32gui
+import win32api, win32con, win32gui, win32event
 from release_updater import current_version, download_and_verify, is_newer_version, latest_release, spawn_update
 from app_runtime import APP_ROOT, RESOURCE_ROOT, FROZEN, command, watch_update
 from diagnostics import configure_logging, get_logger, logging_arguments, timed_operation, traced
@@ -216,34 +216,37 @@ class Manager:
     def __init__(self):
         self.data=load(); self.root=tk.Tk(); self.root.title("DESKFLOW · 智能桌面整理管理器")
         self.root.withdraw()
+        # Only --show or a tray command opens the manager in a new session.
+        self.set_window_visibility(False)
         if self.data.get("autostart"): self.write_autostart_entry()
         try: self.root.iconbitmap(default=str(ICON_ICO))
         except tk.TclError: pass
-        self.root.geometry("660x500"); self.root.configure(bg="#101827"); self.root.resizable(False,False)
-        self.brand_icon = self.load_brand_icon(46)
+        self.root.geometry("660x500"); self.root.configure(bg="#f6f8f8"); self.root.resizable(False,False)
+        self.brand_icon = self.load_brand_icon(52)
         self.configure_theme()
         # The tray window is also used through small RDP desktops.  Keep the
         # controls in a scrollable body so a newly added setting can never be
         # pushed below the bottom edge of the current work area.
-        self.canvas=tk.Canvas(self.root,bg="#101827",highlightthickness=0,bd=0)
+        self.canvas=tk.Canvas(self.root,bg="#f6f8f8",highlightthickness=0,bd=0)
         self.scrollbar=ttk.Scrollbar(self.root,orient="vertical",command=self.canvas.yview,style="Deskflow.Vertical.TScrollbar")
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
-        self.body=tk.Frame(self.canvas,bg="#101827")
+        self.body=tk.Frame(self.canvas,bg="#f6f8f8")
         self.body_window=self.canvas.create_window((0,0),window=self.body,anchor="nw")
         self.body.bind("<Configure>",self.update_scroll_region)
         self.canvas.bind("<Configure>",lambda event: self.canvas.itemconfigure(self.body_window,width=event.width))
         self.root.bind_all("<MouseWheel>", lambda event: self.canvas.yview_scroll(-1 * (event.delta // 120), "units"), add="+")
         self.canvas.pack(side="left",fill="both",expand=True)
         self.scrollbar.pack(side="right",fill="y")
-        self.status=tk.StringVar(); self.update_status=tk.StringVar(value=f"当前版本 {current_version()}")
+        self.status=tk.StringVar(); self.update_status=tk.StringVar()
         self.update_busy=False; self.tray_icon=None; self.tray_actions=queue.Queue(); self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self._tray_ready = False
         self._tray_fallback_job = None
-        self._tray_retried = False
+        self._tray_attempt = 0
         self._display_recovery_job = None
         self._window_placement_hwnd = None
         self.root.bind("<Map>", self.ensure_window_placement_hook, add="+")
         self.tray_status=tk.StringVar(value="正在连接通知区域…")
+        self.root.bind("<Unmap>", self.on_minimize, add="+")
         self.draw(); self.refresh()
         self.ensure_tray()
         self.schedule_tray_fallback()
@@ -258,6 +261,9 @@ class Manager:
         try:
             image = Image.open(ICON_PNG).convert("RGBA")
             image.thumbnail((size, size), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (size * 4, size * 4))
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, size * 4 - 1, size * 4 - 1), radius=size, fill=255)
+            image = Image.composite(image, Image.new("RGBA", image.size), mask.resize(image.size, Image.Resampling.LANCZOS))
             return ImageTk.PhotoImage(image)
         except (OSError, tk.TclError):
             return None
@@ -265,19 +271,57 @@ class Manager:
         style = ttk.Style(self.root)
         try: style.theme_use("clam")
         except tk.TclError: pass
-        style.configure("Deskflow.TCombobox", fieldbackground="#17243a", background="#20324c", foreground="#eef6ff", arrowcolor="#7ee6ff", padding=5)
-        style.map("Deskflow.TCombobox", fieldbackground=[("readonly", "#17243a")], foreground=[("readonly", "#eef6ff")], selectbackground=[("readonly", "#263d5b")])
-        style.configure("Deskflow.Vertical.TScrollbar", background="#263a57", troughcolor="#101827", bordercolor="#101827", arrowcolor="#7ee6ff")
+        style.configure("Deskflow.TCombobox", bordercolor="#d0dfdc", lightcolor="#ffffff", darkcolor="#ffffff", fieldbackground="#ffffff", background="#e3ecea", foreground="#1a3434", arrowcolor="#17695f", padding=5)
+        style.map("Deskflow.TCombobox", fieldbackground=[("readonly", "#ffffff")], foreground=[("readonly", "#1a3434")], selectbackground=[("readonly", "#cce9e2")])
+        style.configure("Deskflow.Vertical.TScrollbar", background="#d2dfdc", troughcolor="#f6f8f8", bordercolor="#f6f8f8", arrowcolor="#17695f")
+        self._button_images = []
+        for tone, (fill, hover, pressed, ink) in {
+            "primary": ("#17695f", "#125c53", "#11473f", "#ffffff"),
+            "secondary": ("#e2ecea", "#d4e5e2", "#c0dad6", "#214f49"),
+            "danger": ("#f9e9e7", "#f6d9d6", "#efc6c4", "#973e38"),
+        }.items():
+            # Stretch the solid centre only. Native ttk retains keyboard,
+            # focus, disabled and pointer behaviour at every button width.
+            images = []
+            for color in (fill, hover, pressed, "#edf0f2"):
+                tile = Image.new("RGBA", (96, 96))
+                ImageDraw.Draw(tile).rounded_rectangle((0, 0, 95, 95), radius=33, fill=color)
+                images.append(ImageTk.PhotoImage(tile.resize((24, 24), Image.Resampling.LANCZOS)))
+            self._button_images.extend(images)
+            name = "Deskflow." + tone
+            style.element_create(name, "image", images[0], ("disabled", images[3]),
+                                 ("pressed", images[2]), ("active", images[1]), border=10, sticky="nsew")
+            key = name + ".TButton"
+            style.layout(key, [(name, {"sticky": "nsew", "children": [
+                ("Button.focus", {"sticky": "nsew", "children": [
+                    ("Button.padding", {"sticky": "nsew", "children": [
+                        ("Button.label", {"sticky": "nsew"})]})]})]})])
+            style.configure(key, foreground=ink, background="#f6f8f8", anchor="center",
+                            padding=(6, 1), font=("Microsoft YaHei UI", 10))
+            style.map(key, background=[("disabled", "#f6f8f8"), ("active", "#f6f8f8")], foreground=[("disabled", "#77848a"), ("active", ink)])
+        style.configure("Deskflow.Horizontal.TScale", background="#247c70", troughcolor="#dce9e6",
+                        bordercolor="#dce9e6", lightcolor="#247c70", darkcolor="#247c70", slidersize=14)
+        style.map("Deskflow.Horizontal.TScale", background=[("active", "#125c53")])
+
+    @staticmethod
+    def slider(parent, label, var, low, high, row, column, suffix=""):
+        cell = tk.Frame(parent, bg=parent["bg"])
+        cell.grid(row=row, column=column, sticky="ew", padx=10, pady=4)
+        tk.Label(cell, text=label, bg=cell["bg"], fg="#284747", font=("Microsoft YaHei UI", 10)).pack(side="left")
+        value = tk.StringVar(value=f"{var.get()}{suffix}")
+        tk.Label(cell, textvariable=value, width=4, anchor="e", bg=cell["bg"], fg="#17695f",
+                 font=("Segoe UI", 10, "bold")).pack(side="right")
+        def change(raw):
+            var.set(round(float(raw)))
+            value.set(f"{var.get()}{suffix}")
+        scale = ttk.Scale(cell, from_=low, to=high, value=var.get(), orient="horizontal", length=114,
+                          command=change, style="Deskflow.Horizontal.TScale")
+        scale.pack(side="right", fill="x", expand=True, padx=(6, 0))
+
     def action_button(self, parent, text, command, *, tone="secondary", width=None):
-        palette = {
-            "primary": ("#16bfd4", "#071824", "#48e7f4"),
-            "secondary": ("#22344e", "#eef6ff", "#304a6c"),
-            "violet": ("#5d52b8", "#ffffff", "#786ee8"),
-            "danger": ("#4b2a3c", "#ffdce6", "#734158"),
-        }[tone]
-        return tk.Button(parent, text=text, command=command, width=width, cursor="hand2", relief="flat", bd=0,
-                         bg=palette[0], fg=palette[1], activebackground=palette[2], activeforeground=palette[1],
-                         font=("Microsoft YaHei UI", 10, "bold"), padx=11, pady=7, highlightthickness=0)
+        return ttk.Button(parent, text=text, command=command, width=width or -1,
+                          cursor="hand2", style=f"Deskflow.{tone}.TButton")
+
     def update_scroll_region(self, _event=None):
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
     def fit_to_work_area(self):
@@ -285,7 +329,7 @@ class Manager:
         requested_width=self.body.winfo_reqwidth(); requested_height=self.body.winfo_reqheight()
         available_width=max(420,self.root.winfo_screenwidth()-40)
         available_height=max(320,self.root.winfo_screenheight()-70)
-        width=min(max(620,requested_width),available_width)
+        width=min(max(640,requested_width + self.scrollbar.winfo_reqwidth()),available_width)
         height=min(requested_height,available_height)
         self.root.geometry(f"{width}x{height}")
         self.root.update_idletasks()
@@ -295,9 +339,11 @@ class Manager:
         self.fit_to_work_area()
         self.ensure_window_placement_hook()
         self.restore_window_position()
-        if self.data.get("window_visible") is True:
-            self.root.deiconify()
-            self.root.after_idle(self.remember_initial_window_position)
+
+
+    def on_minimize(self, event):
+        if event.widget is self.root and self.tray.get() and self.root.state() == "iconic":
+            self.hide_to_tray()
 
     def ensure_window_placement_hook(self, event=None):
         if event is not None and event.widget is not self.root:
@@ -415,78 +461,86 @@ class Manager:
         self.root.after_idle(self.remember_initial_window_position)
 
     def schedule_tray_fallback(self):
-        if self.data.get("window_visible") is not True and self._tray_fallback_job is None:
-            self._tray_fallback_job = self.root.after(self.TRAY_RECOVERY_MS, self.show_tray_fallback)
+        if self._tray_fallback_job is None and not self._tray_ready:
+            delay = min(30000, self.TRAY_RECOVERY_MS * 2 ** getattr(self, "_tray_attempt", 0))
+            self._tray_fallback_job = self.root.after(delay, self.show_tray_fallback)
 
     def show_tray_fallback(self):
         self._tray_fallback_job = None
-        if self.data.get("window_visible") is True or self._tray_ready:
+        if self._tray_ready:
             return
+        self._tray_attempt = min(6, getattr(self, "_tray_attempt", 0) + 1)
         icon = self.tray_icon
-        if icon and icon.worker_alive():
-            if icon.registered:
-                return  # A successful receipt is already on its way to Tk.
-            if not self._tray_retried:
-                self._tray_retried = True
-                try:
-                    if icon.retry_registration():
-                        self.schedule_tray_fallback()
-                        return
-                except win32api.error:
-                    logger.warning("manager.tray_retry failed", exc_info=True)
-        self.tray_status.set("通知区域暂不可用，窗口保持打开；可点击“重试托盘”")
-        self.root.deiconify()
+        if not icon or not icon.worker_alive():
+            self.ensure_tray()
+        elif not icon.registered:
+            try:
+                icon.retry_registration()
+            except win32api.error:
+                logger.warning("manager.tray_retry failed", exc_info=True)
+        if hasattr(self, "retry_button"):
+            self.retry_button.pack(side="right")
+        self.tray_status.set("托盘正在自动重连…")
+        self.schedule_tray_fallback()
+
     def draw(self):
-        bg="#101827"; fg="#eef6ff"; accent="#7ee6ff"; body=self.body
+        bg="#f6f8f8"; fg="#1a3434"; accent="#17695f"; body=self.body
         header=tk.Frame(body,bg=bg); header.pack(fill="x",padx=28,pady=(18,2))
         if self.brand_icon: tk.Label(header,image=self.brand_icon,bg=bg).pack(side="left",padx=(0,12))
         heading=tk.Frame(header,bg=bg); heading.pack(side="left")
-        tk.Label(heading,text="DESKFLOW",font=("Segoe UI",24,"bold"),fg=accent,bg=bg).pack(anchor="w")
-        tk.Label(heading,text=f"桌面整理 · AI 协作 · v{current_version()}",font=("Microsoft YaHei UI",10),fg="#9eb1c9",bg=bg).pack(anchor="w")
-        box=tk.Frame(body,bg="#17243a",highlightbackground="#2c4a70",highlightthickness=1); box.pack(fill="x",padx=28,pady=12)
-        tk.Label(box,text="运行概览",anchor="w",font=("Microsoft YaHei UI",9,"bold"),fg="#82dff0",bg="#17243a").pack(fill="x",padx=16,pady=(10,0))
-        tk.Label(box,textvariable=self.status,justify="left",anchor="w",font=("Microsoft YaHei UI",11),fg=fg,bg="#17243a").pack(fill="x",padx=16,pady=(3,11))
-        actions=tk.Frame(body,bg=bg); actions.pack(fill="x",padx=28)
-        self.install=self.action_button(actions,"安装",self.install_app,tone="secondary",width=11); self.install.grid(row=0,column=0,padx=4,pady=4)
-        self.enable=self.action_button(actions,"启用并显示",self.enable_app,tone="primary",width=11); self.enable.grid(row=0,column=1,padx=4,pady=4)
-        self.stop=self.action_button(actions,"暂停显示",self.stop_app,tone="violet",width=11); self.stop.grid(row=0,column=2,padx=4,pady=4)
-        self.remove=self.action_button(actions,"卸载",self.uninstall,tone="danger",width=11); self.remove.grid(row=0,column=3,padx=4,pady=4)
-        prefs=tk.LabelFrame(body,text="外观偏好",fg="#a9dff0",bg=bg,highlightbackground="#314564",highlightthickness=1,padx=10,pady=5,font=("Microsoft YaHei UI",9,"bold"))
+        tk.Label(heading,text="Deskflow",font=("Segoe UI",24,"bold"),fg=accent,bg=bg).pack(anchor="w")
+        tk.Label(heading,text=f"桌面整理    /    v{current_version()}",font=("Microsoft YaHei UI",10),fg="#5c7171",bg=bg).pack(anchor="w")
+        box=tk.Frame(body,bg="#ffffff",highlightbackground="#dce6e3",highlightthickness=1); box.pack(fill="x",padx=28,pady=12)
+        tk.Label(box,text="运行状态",anchor="w",font=("Microsoft YaHei UI",9,"bold"),fg="#17695f",bg="#ffffff").pack(fill="x",padx=16,pady=(10,0))
+        tk.Label(box,textvariable=self.status,justify="left",anchor="w",font=("Microsoft YaHei UI",11),fg=fg,bg="#ffffff").pack(fill="x",padx=16,pady=(3,11))
+        actions=tk.Frame(body,bg=bg); actions.pack(fill="x",padx=24)
+        actions.columnconfigure((0, 1, 2, 3), weight=1, uniform="actions")
+        self.install=self.action_button(actions,"安装",self.install_app,tone="secondary",width=10); self.install.grid(row=0,column=0,padx=4,pady=4,sticky="ew")
+        self.enable=self.action_button(actions,"启用整理",self.enable_app,tone="primary",width=10); self.enable.grid(row=0,column=1,padx=4,pady=4,sticky="ew")
+        self.stop=self.action_button(actions,"暂停整理",self.stop_app,tone="secondary",width=10); self.stop.grid(row=0,column=2,padx=4,pady=4,sticky="ew")
+        self.remove=self.action_button(actions,"卸载",self.uninstall,tone="danger",width=10); self.remove.grid(row=0,column=3,padx=4,pady=4,sticky="ew")
+        prefs=tk.LabelFrame(body,text="外观偏好",fg="#1e504b",bg=bg,highlightbackground="#dae5e2",bd=0,highlightthickness=1,padx=12,pady=5,font=("Microsoft YaHei UI",9,"bold"))
         prefs.pack(fill="x",padx=28,pady=(3,6))
-        current_ui = self.settings_data()
+        # Before the overlay starts /layout cannot respond. Read its last
+        # persisted values without blocking startup on a localhost timeout.
+        try:
+            layout = Path(os.environ["APPDATA"]) / "SmartDesktopOrganizer" / "layout.json"
+            current_ui = json.loads(layout.read_text(encoding="utf-8")).get("ui", {})
+        except (OSError, ValueError, KeyError):
+            current_ui = {}
         # People adjust the space each desktop item occupies, not a separate
         # font and icon recipe.  Keep legacy values only for MCP compatibility.
         self.cell_size=tk.IntVar(value=max(44, min(72, int(current_ui.get("cell_size", int(current_ui.get("icon_size", 28)) + 30)))))
         self.font_size=tk.IntVar(value=max(8, min(14, int(current_ui.get("font_size", 9)))))
         self.layout_footprint=tk.IntVar(value=round(max(.45, min(.95, float(current_ui.get("layout_footprint", .82)))) * 100))
         self.alpha=tk.IntVar(value=round(float(current_ui.get("alpha", .22)) * 100))
-        scale_style={"bg":bg,"fg":"#c9d7e8","troughcolor":"#20344f","activebackground":"#7ee6ff","highlightthickness":0}
-        tk.Label(prefs,text="单元格大小",fg=fg,bg=bg).grid(row=0,column=0,sticky="w"); tk.Scale(prefs,from_=44,to=72,variable=self.cell_size,orient="horizontal",length=230,**scale_style).grid(row=0,column=1,columnspan=3,sticky="w")
-        tk.Label(prefs,text="底板不透明度",fg=fg,bg=bg).grid(row=0,column=4,sticky="w"); tk.Scale(prefs,from_=8,to=70,variable=self.alpha,orient="horizontal",length=115,**scale_style).grid(row=0,column=5)
-        tk.Label(prefs,text="桌面占用",fg=fg,bg=bg).grid(row=1,column=0,sticky="w"); tk.Scale(prefs,from_=45,to=95,variable=self.layout_footprint,orient="horizontal",length=230,**scale_style).grid(row=1,column=1,columnspan=3,sticky="w")
-        tk.Label(prefs,text="文字大小",fg=fg,bg=bg).grid(row=1,column=4,sticky="w"); tk.Scale(prefs,from_=8,to=14,variable=self.font_size,orient="horizontal",length=115,**scale_style).grid(row=1,column=5)
-        self.action_button(prefs,"选背景色",self.choose_background,tone="secondary").grid(row=2,column=0,columnspan=2,pady=(5,0),sticky="w")
-        self.action_button(prefs,"应用偏好",self.apply_preferences,tone="primary").grid(row=2,column=4,columnspan=2,pady=(5,0),sticky="e")
-        tk.Label(prefs,text="底板透明度只影响玻璃背景；文字与图标始终保持完全不透明。",fg="#8fdff3",bg=bg).grid(row=3,column=0,columnspan=6,pady=(4,0),sticky="w")
+        prefs.columnconfigure((0, 1), weight=1, uniform="pref")
+        self.slider(prefs, "单元格大小", self.cell_size, 44, 72, 0, 0)
+        self.slider(prefs, "背景不透明度", self.alpha, 8, 70, 0, 1, "%")
+        self.slider(prefs, "桌面占用", self.layout_footprint, 45, 95, 1, 0, "%")
+        self.slider(prefs, "文字大小", self.font_size, 8, 14, 1, 1)
+        self.action_button(prefs,"选背景色",self.choose_background,tone="secondary").grid(row=2,column=0,padx=10,pady=(5,0),sticky="w")
+        self.action_button(prefs,"应用偏好",self.apply_preferences,tone="primary").grid(row=2,column=1,padx=10,pady=(5,0),sticky="e")
+        tk.Label(prefs,text="透明度只影响背景，图标和文字保持清晰。",fg="#486665",bg=bg).grid(row=3,column=0,columnspan=2,padx=10,pady=(4,0),sticky="w")
         lower=tk.Frame(body,bg=bg); lower.pack(fill="x",padx=28,pady=3)
         self.auto=tk.BooleanVar(value=self.data.get("autostart",False))
-        tk.Checkbutton(lower,text="登录后自动启用",variable=self.auto,command=self.set_autostart,fg=fg,bg=bg,selectcolor="#19263a",activebackground=bg,activeforeground=fg).pack(side="left")
-        self.tray=tk.BooleanVar(value=self.data.get("minimize_to_tray",True)); tk.Checkbutton(lower,text="关闭时收进托盘",variable=self.tray,command=self.set_tray,fg=fg,bg=bg,selectcolor="#19263a",activebackground=bg,activeforeground=fg).pack(side="left",padx=16)
+        tk.Checkbutton(lower,text="登录后自动启用",variable=self.auto,command=self.set_autostart,fg=fg,bg=bg,selectcolor="#ffffff",activebackground=bg,activeforeground=fg).pack(side="left")
+        self.tray=tk.BooleanVar(value=self.data.get("minimize_to_tray",True)); tk.Checkbutton(lower,text="关闭时收进托盘",variable=self.tray,command=self.set_tray,fg=fg,bg=bg,selectcolor="#ffffff",activebackground=bg,activeforeground=fg).pack(side="left",padx=16)
         self.action_button(lower,"打开整理器设置",self.open_settings,tone="secondary").pack(side="right")
         self.update_button=self.action_button(lower,"检查更新",self.check_for_updates,tone="secondary")
         self.update_button.pack(side="right",padx=(0,8))
         tray_row=tk.Frame(body,bg=bg); tray_row.pack(fill="x",padx=28,pady=3)
-        tk.Label(tray_row,textvariable=self.tray_status,fg="#8fdff3",bg=bg,anchor="w",wraplength=450).pack(side="left",fill="x",expand=True)
-        self.action_button(tray_row,"重试托盘",self.retry_tray,tone="secondary").pack(side="right")
-        tk.Label(body,textvariable=self.update_status,fg="#8fdff3",bg=bg).pack(anchor="e",padx=28,pady=(0,3))
-        recovery=tk.LabelFrame(body,text="屏幕恢复与排版",fg="#a9dff0",bg=bg,highlightbackground="#314564",highlightthickness=1,padx=10,pady=5,font=("Microsoft YaHei UI",9,"bold"))
+        tk.Label(tray_row,textvariable=self.tray_status,fg="#486665",bg=bg,anchor="w",wraplength=450).pack(side="left",fill="x",expand=True)
+        self.retry_button = self.action_button(tray_row,"重试托盘",self.retry_tray)
+        tk.Label(tray_row,textvariable=self.update_status,fg="#17695f",bg=bg,wraplength=310).pack(side="right")
+        recovery=tk.LabelFrame(body,text="屏幕恢复与排版",fg="#1e504b",bg=bg,highlightbackground="#dae5e2",bd=0,highlightthickness=1,padx=12,pady=5,font=("Microsoft YaHei UI",9,"bold"))
         recovery.pack(fill="x",padx=28,pady=(0,4))
         self.monitor_choices = self.monitor_choices_for_manager()
         self.monitor_label = tk.StringVar(value=next(iter(self.monitor_choices)))
         self.monitor_picker = ttk.Combobox(recovery,textvariable=self.monitor_label,values=list(self.monitor_choices),state="readonly",width=28,style="Deskflow.TCombobox")
         self.monitor_picker.pack(side="left")
-        self.action_button(recovery,"移动全部并弹性排版",self.move_all_and_arrange,tone="violet").pack(side="right")
-        tk.Label(body,text="安装仅建立本机入口和配置；卸载不会删除桌面文件。托盘菜单可重新打开管理器、启用整理或退出并恢复原生图标。",wraplength=590,justify="left",fg="#94a6bf",bg=bg).pack(anchor="w",padx=28,pady=(4,8))
+        self.action_button(recovery,"移到此屏并排版",self.move_all_and_arrange,tone="secondary").pack(side="right")
+        tk.Label(body,text="退出整理会恢复桌面图标。卸载时保留桌面文件。",wraplength=590,justify="left",fg="#617373",bg=bg).pack(anchor="w",padx=28,pady=(4,8))
     @traced("manager.health_request")
     def online(self):
         try: urlopen("http://127.0.0.1:8765/health",timeout=0.8).read(); return True
@@ -510,29 +564,19 @@ class Manager:
             label = f"屏幕 {screen_number} · {right-left}×{bottom-top}"
             choices[label] = f"monitor:{int(handle)}"
         return choices
-    def apply_monitor_and_arrange(self, target: str, notify_failure: bool = True) -> bool:
-        self.enable_app()
-        # Starting the overlay is asynchronous.  Wait for its localhost API
-        # before issuing the move; the old immediate request was the reason
-        # the manager's screen-recovery button appeared to do nothing.
-        for _ in range(15):
-            if self.online():
-                break
-            time.sleep(.1)
-        try:
-            req=Request("http://127.0.0.1:8765/settings",data=json.dumps({"target_monitor": target}).encode(),method="POST",headers={"Content-Type":"application/json"})
-            applied=json.loads(urlopen(req,timeout=2).read()).get("ui", {}).get("target_monitor")
-            # Never silently turn an unrecognised selection into the primary
-            # display.  The button must either move to the requested monitor
-            # or report a concrete failure to the user.
-            if applied != target:
-                raise RuntimeError(f"target monitor was not accepted: {applied!r}")
-            self.api_post("/arrange-top-right")
-            return True
-        except Exception as exc:
-            if notify_failure:
-                messagebox.showerror("DESKFLOW", f"未能移动到所选屏幕，原布局未被替换。\n{exc}",parent=self.root)
-            return False
+    def apply_monitor_and_arrange(self, target=None):
+        self.run_overlay_action("arrange", target)
+
+    def arrange_overlay(self, target):
+        if target is None:
+            target = self.settings_data().get("target_monitor", "primary")
+        req = Request("http://127.0.0.1:8765/settings", data=json.dumps({"target_monitor": target}).encode(),
+                      method="POST", headers={"Content-Type": "application/json"})
+        applied = json.loads(urlopen(req, timeout=2).read()).get("ui", {}).get("target_monitor")
+        if applied != target:
+            raise RuntimeError(f"目标屏幕未被接受 {applied!r}")
+        self.api_post("/arrange-top-right")
+
     def selected_monitor_target(self) -> tuple[str | None, str]:
         """Resolve the picker against a fresh monitor enumeration.
 
@@ -555,8 +599,8 @@ class Manager:
         if target is None:
             messagebox.showerror("DESKFLOW", f"找不到“{selection}”。远程桌面屏幕列表已变化，请重新选择后再试。",parent=self.root)
             return
-        if self.apply_monitor_and_arrange(target):
-            self.status.set(f"显示状态：已移动全部块到 {selection} 并完成弹性排版")
+        self.apply_monitor_and_arrange(target)
+
     def refresh(self):
         # Localhost can still time out. Never make the Tk input thread wait for
         # an HTTP request, and keep only one probe / scheduled refresh active.
@@ -578,7 +622,9 @@ class Manager:
 
     def update_status_controls(self, live):
         installed=self.data.get("installed",False)
-        self.status.set(f"安装状态：{'已安装' if installed else '未安装'}\n显示状态：{'正在运行（本机服务已连接）' if live else '未运行'}\n自动启用：{'已开启' if self.data.get('autostart') else '未开启'}")
+        state = "正在整理" if live else ("整理已暂停" if installed else "尚未安装")
+        auto = "登录后自动启用" if self.data.get("autostart") else "手动启用"
+        self.status.set(f"{state}    ·    {auto}")
         self.install.configure(state="disabled" if installed else "normal"); self.enable.configure(state="normal" if installed else "disabled")
         self.stop.configure(state="normal" if live else "disabled"); self.remove.configure(state="normal" if installed else "disabled")
     def check_for_updates(self, silent=False):
@@ -672,78 +718,128 @@ class Manager:
         except FileNotFoundError: pass
     @traced("manager.enable_app")
     def enable_app(self):
-        if not self.data.get("installed"): self.install_app()
-        if not self.online():
-            proc=subprocess.Popen(command("overlay", *logging_arguments()),cwd=APP_ROOT,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-            self.data["pid"]=proc.pid; save(self.data)
-        self.refresh()
+        self.run_overlay_action("enable")
+
     @traced("manager.open_settings")
     def open_settings(self):
-        if getattr(self, "_settings_pending", False):
+        self.run_overlay_action("settings")
+
+    def run_overlay_action(self, action, payload=None):
+        # Serialize lifecycle changes with settings writes. The next worker
+        # must see the PID committed by the previous completion on Tk.
+        pending = getattr(self, "_pending_action", None)
+        if pending:
+            if action != pending or action in ("arrange", "preferences") or self._queued_actions:
+                self._queued_actions.pop(action, None)
+                self._queued_actions[action] = payload
             return
-        if not self.data.get("installed"):
+        if action != "stop" and not self.data.get("installed"):
             self.install_app()
-        self._settings_pending = True
-        def request_settings():
-            pid = None
+        if not hasattr(self, "_queued_actions"):
+            self._queued_actions = {}
+        self._pending_action = action
+        self._settings_pending = action == "settings"
+        self._preferences_pending = action == "preferences"
+        pid = self.data.get("pid")
+        labels = {"settings": "正在打开设置", "enable": "正在启用整理",
+                  "preferences": "正在应用外观", "stop": "正在恢复桌面图标", "arrange": "正在排版"}
+        if hasattr(self, "update_status"):
+            self.update_status.set(labels[action] + "…")
+
+        def work():
+            started = None
+            error = None
             try:
-                if not self.online():
-                    pid = subprocess.Popen(command("overlay", *logging_arguments()), cwd=APP_ROOT,
-                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).pid
-                for _ in range(15):
-                    if self.online():
-                        break
-                    time.sleep(.1)
-                self.api_post("/open-settings")
-                self.tray_actions.put(("settings-result", (pid, None)))
-            except Exception as error:
-                logger.exception("manager.open_settings.failed")
-                self.tray_actions.put(("settings-result", (pid, str(error))))
-        threading.Thread(target=request_settings, name="deskflow-settings-request", daemon=True).start()
+                if action == "stop":
+                    self.stop_overlay(pid)
+                else:
+                    if not self.online():
+                        started = subprocess.Popen(command("overlay", *logging_arguments()), cwd=APP_ROOT,
+                                                   creationflags=subprocess.CREATE_NO_WINDOW).pid
+                        for _ in range(15):
+                            if self.online():
+                                break
+                            time.sleep(.1)
+                        else:
+                            raise TimeoutError("整理服务尚未就绪")
+                    if action == "settings":
+                        self.api_post("/open-settings")
+                    elif action == "arrange":
+                        self.arrange_overlay(payload)
+                    elif action == "preferences":
+                        with timed_operation("manager.preferences_request"):
+                            req = Request("http://127.0.0.1:8765/settings", data=json.dumps(payload).encode(),
+                                          method="POST", headers={"Content-Type": "application/json"})
+                            with urlopen(req, timeout=2) as response:
+                                response.read()
+            except Exception as exc:
+                logger.exception("manager.%s.failed", action)
+                error = str(exc)
+            self.tray_actions.put((action + "-result", (started, error)))
+
+        threading.Thread(target=work, name="deskflow-" + action, daemon=True).start()
+
+    def finish_overlay_action(self, action, result):
+        pid, error = result
+        self._pending_action = None
+        self._settings_pending = self._preferences_pending = False
+        if pid or (action == "stop" and not error):
+            self.data["pid"] = pid
+            self.save_window_state()
+        if hasattr(self, "update_status"):
+            completed = {"preferences": "外观已应用", "settings": "设置已打开", "enable": "整理已启用",
+                         "arrange": "已发送排版请求", "stop": "已暂停整理"}
+            self.update_status.set("操作未完成 · " + error if error else completed[action])
+        if error and (self.data.get("window_visible", True) or getattr(self, "_after_stop", None)):
+            messagebox.showinfo("DESKFLOW", f"操作未完成，请重试。\n{error}", parent=self.root)
+        if getattr(self, "_after_stop", None):
+            if action == "stop":
+                self._queued_actions.clear()
+                callback, self._after_stop = self._after_stop, None
+                if not error:
+                    callback()
+            else:
+                self.stop_app()
+            return
+        if self._queued_actions:
+            next_action = next(iter(self._queued_actions))
+            self.run_overlay_action(next_action, self._queued_actions.pop(next_action))
+
     @traced("manager.apply_preferences")
     def apply_preferences(self):
         payload={"cell_size":self.cell_size.get(),"font_size":self.font_size.get(),"layout_footprint":self.layout_footprint.get()/100,"alpha":self.alpha.get()/100}
         if self.data.get("background"): payload["background"]=self.data["background"]
-        if getattr(self, "_preferences_pending", False):
-            self._preferences_latest = payload
-            return
-        if not self.data.get("installed"):
-            self.install_app()
-        self.request_preferences(payload)
+        self.run_overlay_action("preferences", payload)
 
-    def request_preferences(self, payload):
-        self._preferences_pending = True
-        self._preferences_latest = None
-        def request():
-            pid = None
-            try:
-                if not self.online():
-                    pid = subprocess.Popen(command("overlay", *logging_arguments()), cwd=APP_ROOT,
-                                           creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)).pid
-                for _ in range(15):
-                    if self.online():
-                        break
-                    time.sleep(.1)
-                with timed_operation("manager.preferences_request"):
-                    req=Request("http://127.0.0.1:8765/settings",data=json.dumps(payload).encode(),method="POST",headers={"Content-Type":"application/json"})
-                    with urlopen(req,timeout=2) as response:
-                        response.read()
-                self.tray_actions.put(("preferences-result", (pid, None)))
-            except Exception as error:
-                logger.exception("manager.apply_preferences.failed")
-                self.tray_actions.put(("preferences-result", (pid, str(error))))
-        threading.Thread(target=request, name="deskflow-preferences", daemon=True).start()
     def choose_background(self):
         color=colorchooser.askcolor(color=self.data.get("background","#101827"),parent=self.root)[1]
         if color: self.data["background"]=color; save(self.data)
     def stop_app(self):
-        try: self.api_post("/show-native-icons"); time.sleep(.4)
-        except Exception: pass
-        pid=self.data.get("pid")
+        self.run_overlay_action("stop")
+
+    def stop_overlay(self, pid):
+        # The overlay launches user applications. Never kill its process
+        # tree, or trust a saved PID as authority to terminate a process.
+        handle = None
         if pid:
-            try: subprocess.run(["taskkill","/PID",str(pid),"/T","/F"],capture_output=True)
-            except OSError: pass
-        self.data["pid"]=None; save(self.data); self.refresh()
+            try:
+                handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+            except win32api.error:
+                pass
+        try:
+            try:
+                self.api_post("/show-native-icons")
+            except OSError:
+                if self.online():
+                    raise
+            if handle and win32event.WaitForSingleObject(handle, 5000) == win32event.WAIT_TIMEOUT:
+                raise TimeoutError("整理器尚未退出，请稍后重试")
+            if self.online():
+                raise RuntimeError("整理服务仍在运行")
+        finally:
+            if handle:
+                handle.Close()
+
     def clean_restart_paths(self):
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         return STATE_DIR / "clean-restart.ps1", STATE_DIR / "clean-restart-plan.json"
@@ -786,6 +882,7 @@ class Manager:
             return
         logger.info("manager.restart_clean requested flags=%s", flags)
         self.exit_desktopflow()
+
     def set_autostart(self):
         self.data["autostart"]=bool(self.auto.get())
         if self.auto.get():
@@ -839,23 +936,23 @@ class Manager:
                     continue
                 self._tray_ready = bool(registered and icon.registered and icon.worker_alive())
                 if self._tray_ready:
-                    self._tray_retried = False
+                    self._tray_attempt = 0
                     if self._tray_fallback_job is not None:
                         self.root.after_cancel(self._tray_fallback_job)
                         self._tray_fallback_job = None
-                    self.tray_status.set("通知区域图标已注册；可能位于折叠区")
-                    if self.data.get("window_visible") is not True:
-                        self.root.withdraw()
+                    self.tray_status.set("已连接系统托盘")
+                    if hasattr(self, "retry_button"):
+                        self.retry_button.pack_forget()
                 else:
                     logger.warning("tray.unavailable detail=%s", detail)
-                    self.tray_status.set("通知区域暂不可用；可点击“重试托盘”")
+                    self.tray_status.set("通知区域暂不可用，正在自动重连…")
                     self.schedule_tray_fallback()
             elif action == "enable":
                 self.enable_app()
             elif action == "arrange-current":
-                self.apply_monitor_and_arrange(self.settings_data().get("target_monitor", "primary"), notify_failure=True)
+                self.apply_monitor_and_arrange()
             elif action == "move-and-arrange":
-                self.apply_monitor_and_arrange(target or "primary", notify_failure=True)
+                self.apply_monitor_and_arrange(target or "primary")
             elif action == "stop":
                 self.stop_app()
             elif action == "check-update":
@@ -873,25 +970,10 @@ class Manager:
                 self._health_pending = False
                 self._online_cached = bool(target)
                 self.update_status_controls(bool(target))
-            elif action == "settings-result":
-                self._settings_pending = False
-                pid, error = target
-                if pid:
-                    self.data["pid"] = pid
-                    save(self.data)
-                if error:
-                    messagebox.showinfo("DESKFLOW", f"未能打开设置，请重试。\n{error}", parent=self.root)
-            elif action == "preferences-result":
-                self._preferences_pending = False
-                pid, error = target
-                if pid:
-                    self.data["pid"] = pid
-                    save(self.data)
-                if error:
-                    messagebox.showinfo("DESKFLOW", f"未能应用偏好，请重试。\n{error}", parent=self.root)
-                latest = self._preferences_latest
-                if latest is not None:
-                    self.request_preferences(latest)
+            elif action in ("settings-result", "preferences-result", "enable-result", "stop-result", "arrange-result"):
+                self.finish_overlay_action(action.removesuffix("-result"), target)
+                if getattr(self, "_closed", False):
+                    return
             elif action == "update-error":
                 self.handle_update_error(str(target))
             elif action == "update-ready":
@@ -933,7 +1015,7 @@ class Manager:
         except Exception as exc:
             logger.exception("tray.create failed")
             self.tray_icon = None
-            self.tray_status.set(f"托盘创建失败，管理器保持可见：{exc}")
+            self.tray_status.set(f"托盘创建失败，正在重连：{exc}")
         return False
 
     def retry_tray(self):
@@ -948,15 +1030,17 @@ class Manager:
     def hide_to_tray(self):
         if self.tray.get():
             self.set_window_visibility(False)
-            if self.ensure_tray():
-                self.root.withdraw()
-            else:
-                self.tray_status.set("托盘未就绪，窗口保持可见；可点击“重试托盘”")
+            self.root.withdraw()
+            if not self.ensure_tray():
                 self.schedule_tray_fallback()
         else: self.exit_desktopflow()
     def exit_desktopflow(self):
+        self._after_stop = self.close_manager
         self.stop_app()
+
+    def close_manager(self):
         if self.tray_icon: self.tray_icon.stop(); self.tray_icon=None
+        self._closed = True
         self.root.destroy()
     def uninstall(self):
         if FROZEN:
@@ -964,7 +1048,10 @@ class Manager:
             self.exit_desktopflow()
             return
         if not messagebox.askyesno("确认卸载","将关闭整理器并删除它的本机配置和自动启动入口；不会删除桌面文件。是否继续？",parent=self.root): return
+        self._after_stop = self.remove_entries
         self.stop_app()
+
+    def remove_entries(self):
         if STARTUP.exists(): STARTUP.unlink()
         if DESKTOP_SHORTCUT.exists(): DESKTOP_SHORTCUT.unlink()
         self.remove_context_menu()
@@ -1011,7 +1098,7 @@ def main():
         if args.show:
             manager.root.after_idle(manager.show_manager)
         if FROZEN: print('Manager initialized.', flush=True)
-        if args.install or args.start:
+        if args.install or (args.start and not manager.data.get("installed")):
             manager.install_app()
             if FROZEN: print('Manager installation entries registered.', flush=True)
         if args.install or args.start:

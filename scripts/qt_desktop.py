@@ -10,6 +10,10 @@ or dark rectangle behind native icons.
 from __future__ import annotations
 
 from copy import deepcopy
+import ctypes
+from ctypes import wintypes
+import win32gui
+import win32con
 import os
 import queue
 import re
@@ -185,6 +189,36 @@ class HeaderButton(QToolButton):
         super().mousePressEvent(event)
 
 
+class _WindowPos(ctypes.Structure):
+    _fields_ = [("hwnd", wintypes.HWND), ("after", wintypes.HWND),
+                ("x", ctypes.c_int), ("y", ctypes.c_int),
+                ("cx", ctypes.c_int), ("cy", ctypes.c_int), ("flags", wintypes.UINT)]
+
+
+def _desktop_event(message, *, tip=False):
+    """Constrain only desktop surfaces. Leave dialogs, menus and drag input alone."""
+    msg = wintypes.MSG.from_address(int(message))
+    if msg.message == win32con.WM_MOUSEACTIVATE:
+        return True, win32con.MA_NOACTIVATE
+    if msg.message == win32con.WM_WINDOWPOSCHANGING and msg.lParam:
+        pos = _WindowPos.from_address(msg.lParam)
+        pos.flags |= win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER
+        if not pos.flags & win32con.SWP_NOZORDER:
+            # Showing a Qt Tool can promote its entire owner chain. Position
+            # a bubble immediately above its panel, never above an application.
+            if tip:
+                panel = win32gui.GetWindow(msg.hWnd, win32con.GW_OWNER)
+                previous = win32gui.GetWindow(panel, win32con.GW_HWNDPREV) if panel else 0
+                if previous and previous != msg.hWnd:
+                    pos.after = previous
+                else:
+                    pos.flags |= win32con.SWP_NOZORDER
+            elif pos.after in (None, ctypes.c_void_p(-1).value):
+                # Shell attachment / maintenance uses a real desktop HWND.
+                pos.flags |= win32con.SWP_NOZORDER
+    return False, 0
+
+
 class TipBubble(QFrame):
     """Non-activating, input-transparent summary beside its desktop panel."""
 
@@ -232,8 +266,10 @@ class TipBubble(QFrame):
         x = panel_rect.right() + 9 if place_right else panel_rect.left() - self.width() - 8
         y = max(bounds.top(), min(anchor_pos.y(), bounds.bottom() - self.height() + 1))
         self.move(x, y)
-        self.raise_()
         self.show()
+
+    def nativeEvent(self, event_type, message):
+        return _desktop_event(message, tip=True)
 
 
 class ItemWidget(QWidget):
@@ -380,6 +416,9 @@ class PanelWindow(QWidget):
     """Per-pixel glass panel.  Only the painted plate is translucent."""
 
     EDGE = 6
+
+    def nativeEvent(self, event_type, message):
+        return _desktop_event(message)
 
     def __init__(
         self,

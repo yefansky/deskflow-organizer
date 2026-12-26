@@ -117,6 +117,57 @@ class ManagerAsyncTests(unittest.TestCase):
         self.assertEqual(len(m.root.mock_calls), 0)
         self.assertEqual(m.tray_actions.get_nowait()[0], "settings-result")
 
+    def test_stop_only_waits_for_overlay_and_never_kills_children(self):
+        m = self.manager
+        m.online.return_value = False
+        with patch("deskflow_manager.win32api.OpenProcess") as process, patch(
+            "deskflow_manager.win32event.WaitForSingleObject", return_value=0
+        ) as wait, patch("deskflow_manager.subprocess.run") as run:
+            m.stop_overlay(123)
+            m.api_post.assert_called_once_with("/show-native-icons")
+            wait.assert_called_once_with(process.return_value, 5000)
+            process.return_value.Close.assert_called_once()
+            run.assert_not_called()
+
+    def test_enable_then_pause_waits_for_pid_without_blocking_tk(self):
+        m = self.manager
+        m.online.side_effect = [False, True]
+        m.stop_overlay = Mock()
+        with patch("deskflow_manager.threading.Thread", DeferredThread):
+            m.enable_app()
+            m.stop_app()
+            m.stop_app()
+        m.online.assert_not_called()
+        self.assertEqual(len(DeferredThread.calls), 1)
+        with patch("deskflow_manager.subprocess.Popen", return_value=SimpleNamespace(pid=345)), patch("deskflow_manager.save"):
+            self.run_worker()
+            with patch("deskflow_manager.threading.Thread", DeferredThread):
+                m.process_tray_actions()
+            m.stop_overlay.assert_not_called()
+            self.run_worker()
+            m.stop_overlay.assert_called_once_with(345)
+            m.process_tray_actions()
+            self.assertIsNone(m.data["pid"])
+
+    def test_arrange_and_exit_are_serialized(self):
+        m = self.manager
+        m.arrange_overlay = Mock()
+        m.stop_overlay = Mock()
+        m.close_manager = Mock()
+        with patch("deskflow_manager.threading.Thread", DeferredThread):
+            m.apply_monitor_and_arrange("monitor:7")
+            m.exit_desktopflow()
+        m.arrange_overlay.assert_not_called()
+        self.run_worker()
+        m.arrange_overlay.assert_called_once_with("monitor:7")
+        with patch("deskflow_manager.threading.Thread", DeferredThread):
+            m.process_tray_actions()
+        m.close_manager.assert_not_called()
+        self.run_worker()
+        with patch("deskflow_manager.save"):
+            m.process_tray_actions()
+        m.close_manager.assert_called_once()
+
     def test_latest_preferences_wait_for_previous_request(self):
         m = self.manager
         with patch("deskflow_manager.threading.Thread", DeferredThread):

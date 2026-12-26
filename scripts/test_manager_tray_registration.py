@@ -22,7 +22,7 @@ class TrayRegistrationTests(unittest.TestCase):
         m.tray_actions = queue.Queue()
         m._tray_ready = registered
         m._tray_fallback_job = None
-        m._tray_retried = False
+        m._tray_attempt = 0
         m._window_placement_hwnd = None
         m.tray_icon = Mock(registered=registered)
         m.tray_icon.worker_alive.return_value = alive
@@ -41,15 +41,15 @@ class TrayRegistrationTests(unittest.TestCase):
         icon._icon_handle = None
         return icon
 
-    def test_failed_registration_never_withdraws_manager(self):
+    def test_close_remains_hidden_while_registration_fails(self):
         m = self.manager()
         m.tray_icon.retry_registration.return_value = False
         with patch("deskflow_manager.save"):
             m.hide_to_tray()
         m.root.deiconify.assert_not_called()
         m.show_tray_fallback()
-        m.root.withdraw.assert_not_called()
-        m.root.deiconify.assert_called_once()
+        m.root.withdraw.assert_called_once()
+        m.root.deiconify.assert_not_called()
         self.assertIs(m.data["window_visible"], False)
 
     def test_registration_receipt_allows_pending_close(self):
@@ -63,7 +63,7 @@ class TrayRegistrationTests(unittest.TestCase):
         self.assertTrue(m._tray_ready)
         self.assertIsNone(m._tray_fallback_job)
 
-    def test_error_receipt_reopens_manager_without_worker_tk_calls(self):
+    def test_repeated_failures_back_off_without_raising_manager(self):
         m = self.manager(registered=True)
         m.tray_icon.registered = False
         m.tray_icon.retry_registration.return_value = True
@@ -78,13 +78,17 @@ class TrayRegistrationTests(unittest.TestCase):
         m.tray_icon.retry_registration.assert_called_once()
         m.root.deiconify.assert_not_called()
         m.show_tray_fallback()
-        m.root.deiconify.assert_called_once()
-        self.assertIn("保持打开", m.tray_status.set.call_args.args[0])
+        m.root.deiconify.assert_not_called()
+        self.assertEqual(m.tray_icon.retry_registration.call_count, 2)
+        self.assertEqual(m.root.after.call_args.args[0], 3000)
+        for _ in range(8):
+            m.show_tray_fallback()
+        self.assertEqual(m.root.after.call_args.args[0], 30000)
         self.assertNotIn("window_visible", m.data)
         m.tray_icon.registered = True
         m.tray_actions.put(("tray-result", (m.tray_icon, True, "ADD ok")))
         m.process_tray_actions()
-        m.root.withdraw.assert_called_once()
+        m.root.withdraw.assert_not_called()
 
     def test_stale_success_cannot_hide_after_worker_exits(self):
         m = self.manager(registered=True, alive=False)
@@ -120,16 +124,24 @@ class TrayRegistrationTests(unittest.TestCase):
         m.root.deiconify.assert_not_called()
         self.assertIsNone(m._tray_fallback_job)
 
-    def test_silent_start_restores_visible_state_and_default_remains_hidden(self):
+    def test_silent_start_does_not_replay_old_show_request(self):
         m = self.manager()
         m.fit_to_work_area = Mock()
         m.ensure_window_placement_hook = Mock()
         m.restore_window_position = Mock()
-        m.initialize_window()
-        m.root.deiconify.assert_not_called()
         m.data["window_visible"] = True
         m.initialize_window()
-        m.root.deiconify.assert_called_once()
+        m.root.deiconify.assert_not_called()
+
+    def test_minimize_and_dead_worker_recover_silently(self):
+        m = self.manager(alive=False)
+        m.root.state.return_value = "iconic"
+        with patch("deskflow_manager.save"), patch("deskflow_manager.RegisteredTrayIcon") as create:
+            m.on_minimize(SimpleNamespace(widget=m.root))
+            create.assert_called_once()
+            m.root.withdraw.assert_called_once()
+            m.root.deiconify.assert_not_called()
+            self.assertIsNotNone(m._tray_fallback_job)
 
     def test_only_hooks_native_wrapper_after_tk_creates_it(self):
         m = self.manager()
