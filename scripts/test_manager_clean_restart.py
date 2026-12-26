@@ -30,12 +30,12 @@ class CleanRestartTests(unittest.TestCase):
         target(None)
         self.assertEqual(self.manager.tray_actions.get_nowait()[0], "restart-clean")
 
-    def test_tray_action_runs_restart_and_stops_dispatch(self):
+    def test_tray_restart_keeps_dispatch_for_cancel_or_async_exit(self):
         self.manager.restart_clean = Mock()
         self.manager.tray_actions.put(("restart-clean", None))
         self.manager.process_tray_actions()
         self.manager.restart_clean.assert_called_once_with()
-        self.manager.root.after.assert_not_called()
+        self.manager.root.after.assert_called_once_with(80, self.manager.process_tray_actions)
 
     def test_cancel_keeps_current_instance(self):
         with patch("deskflow_manager.process_redirection_flags", return_value=1), \

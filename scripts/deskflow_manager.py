@@ -984,11 +984,11 @@ class Manager:
             elif action == "update-error":
                 self.handle_update_error(str(target))
             elif action == "update-ready":
-                self.apply_downloaded_update(str(target)); return
+                self.apply_downloaded_update(str(target))
             elif action == "restart-clean":
-                self.restart_clean(); return
+                self.restart_clean()
             elif action == "exit":
-                self.exit_desktopflow(); return
+                self.exit_desktopflow()
         if self.root.winfo_exists(): self.root.after(80, self.process_tray_actions)
     def tray_menu_items(self):
         monitors = self.monitor_choices_for_manager()

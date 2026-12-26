@@ -163,6 +163,19 @@ class ManagerAsyncTests(unittest.TestCase):
             m.process_tray_actions()
             self.assertIsNone(m.data["pid"])
 
+    def test_tray_exit_keeps_queue_alive_until_stop_finishes(self):
+        m = self.manager
+        m.close_manager = Mock()
+        m.stop_overlay = Mock()
+        m.tray_actions.put(("exit", None))
+        with patch("deskflow_manager.threading.Thread", DeferredThread):
+            m.process_tray_actions()
+        m.root.after.assert_called_once_with(80, m.process_tray_actions)
+        self.run_worker()
+        with patch("deskflow_manager.save"):
+            m.process_tray_actions()
+        m.close_manager.assert_called_once()
+
     def test_arrange_and_exit_are_serialized(self):
         m = self.manager
         m.arrange_overlay = Mock()
