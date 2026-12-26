@@ -624,9 +624,16 @@ class Manager:
         installed=self.data.get("installed",False)
         state = "正在整理" if live else ("整理已暂停" if installed else "尚未安装")
         auto = "登录后自动启用" if self.data.get("autostart") else "手动启用"
-        self.status.set(f"{state}    ·    {auto}")
-        self.install.configure(state="disabled" if installed else "normal"); self.enable.configure(state="normal" if installed else "disabled")
-        self.stop.configure(state="normal" if live else "disabled"); self.remove.configure(state="normal" if installed else "disabled")
+        summary = f"{state}    ·    {auto}"
+        if self.status.get() != summary:
+            self.status.set(summary)
+        # Reconfiguring ttk image buttons forces a full geometry pass even
+        # when the health probe returned exactly the same value.
+        for button, enabled in ((self.install, not installed), (self.enable, installed),
+                                (self.stop, live), (self.remove, installed)):
+            if button.instate(["disabled"]) == bool(enabled):
+                button.state(["!disabled" if enabled else "disabled"])
+
     def check_for_updates(self, silent=False):
         if not FROZEN:
             self.update_status.set("源码版请使用 Git 同步更新，不安装 Release")

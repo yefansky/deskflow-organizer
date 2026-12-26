@@ -117,6 +117,20 @@ class ManagerAsyncTests(unittest.TestCase):
         self.assertEqual(len(m.root.mock_calls), 0)
         self.assertEqual(m.tray_actions.get_nowait()[0], "settings-result")
 
+    def test_unchanged_probe_does_not_reconfigure_buttons(self):
+        m = self.manager
+        m.status = Mock(get=lambda: "正在整理    ·    手动启用")
+        m.install = Mock(instate=lambda states: True)
+        m.enable = Mock(instate=lambda states: False)
+        m.stop = Mock(instate=lambda states: False)
+        m.remove = Mock(instate=lambda states: False)
+        Manager.update_status_controls(m, True)
+        m.status.set.assert_not_called()
+        for button in (m.install, m.enable, m.stop, m.remove):
+            button.state.assert_not_called()
+        Manager.update_status_controls(m, False)
+        m.stop.state.assert_called_once_with(["disabled"])
+
     def test_stop_only_waits_for_overlay_and_never_kills_children(self):
         m = self.manager
         m.online.return_value = False
