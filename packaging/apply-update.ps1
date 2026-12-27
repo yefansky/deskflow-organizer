@@ -17,7 +17,7 @@ try {
     try { $actualHash = [System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
     finally { $stream.Dispose(); $sha.Dispose() }
     if ($actualHash -ne $ExpectedHash) { throw 'Installer checksum changed.' }
-    $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $InstallRoot + '"'), ('/LOG="' + $log + '.installer.log"'))
+    $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOREDIRECTIONGUARD', ('/DIR="' + $InstallRoot + '"'), ('/LOG="' + $log + '.installer.log"'))
     if (-not $NoLaunch) { $arguments += '/RESTARTAPP=1' }
     $process = Start-Process -FilePath $Installer -ArgumentList $arguments -WindowStyle Hidden -PassThru
     $process.WaitForExit()

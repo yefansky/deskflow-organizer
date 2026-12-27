@@ -20,7 +20,8 @@ from app_runtime import APP_ROOT, RESOURCE_ROOT, FROZEN
 
 
 REPOSITORY = "yefansky/deskflow-organizer"
-RELEASE_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
+LATEST_URL = f"https://github.com/{REPOSITORY}/releases/latest"
+ASSET_BASE = f"https://github.com/{REPOSITORY}/releases/download"
 PACKAGE_NAME = "DESKFLOW-windows-x64.zip"
 CHECKSUM_NAME = PACKAGE_NAME + ".sha256"
 INSTALLER_NAME = "DESKFLOW-windows-x64-Setup.exe"
@@ -67,23 +68,49 @@ def _request_failure(error: OSError, action: str) -> UpdateError:
     return UpdateError(f"{action}失败，请检查网络连接后重试。")
 
 
-def latest_release() -> dict[str, Any]:
-    """Read the public Release using built-in HTTPS, without tools or credentials."""
-    request = urllib.request.Request(RELEASE_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "DESKFLOW-Updater"})
+def _latest_tag() -> str:
+    """Read the latest published tag from the public releases/latest redirect.
+
+    Anonymous GitHub REST API requests are limited to 60 per hour per egress IP.
+    The web redirect is not part of that quota, so all local products can check
+    for updates without competing for the same API budget. Asset names below are
+    part of the release contract; SHA-256 is still verified before installation.
+    """
+    request = urllib.request.Request(LATEST_URL, headers={"User-Agent": "DESKFLOW-Updater"})
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
-            data = json.loads(response.read().decode("utf-8"))
+            final_url = response.geturl()
     except OSError as exc:
         raise _request_failure(exc, "检查更新") from exc
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise UpdateError("更新服务返回了无效的版本信息，请稍后重试。") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("assets"), list):
+
+    path = final_url.split("?", 1)[0].rstrip("/")
+    marker = "/releases/tag/"
+    if marker not in path:
         raise UpdateError("更新服务返回了无效的版本信息，请稍后重试。")
-    version_tuple(str(data.get("tag_name", "")))
-    if data.get("draft") or data.get("prerelease"):
-        raise UpdateError("更新服务尚未提供正式版本，请稍后重试。")
-    data["transport"] = "https"
-    return data
+    tag = path.split(marker, 1)[1]
+    if not tag or "/" in tag:
+        raise UpdateError("更新服务返回了无效的版本信息，请稍后重试。")
+    version_tuple(tag)
+    return tag
+
+
+def latest_release() -> dict[str, Any]:
+    """Build a release descriptor from the redirect without using the REST API."""
+    tag = _latest_tag()
+    base = f"{ASSET_BASE}/{tag}"
+    asset_names = (INSTALLER_NAME, INSTALLER_NAME + ".sha256", PACKAGE_NAME, CHECKSUM_NAME)
+    return {
+        "tag_name": tag,
+        "name": tag,
+        "html_url": f"https://github.com/{REPOSITORY}/releases/tag/{tag}",
+        "draft": False,
+        "prerelease": False,
+        "transport": "https",
+        "assets": [
+            {"name": name, "browser_download_url": f"{base}/{name}"}
+            for name in asset_names
+        ],
+    }
 
 
 def _release_assets(release: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -189,7 +216,7 @@ def _wait_for_process(process_id: int, timeout_ms: int = 120_000) -> None:
 def apply_update(package: Path, wait_pid: int = 0, install_root: Path | None = None, no_launch: bool = False) -> None:
     _wait_for_process(wait_pid)
     if package.suffix.lower() == ".exe":
-        arguments = [str(package), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=" + str(install_root or APP_ROOT)]
+        arguments = [str(package), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOREDIRECTIONGUARD", "/DIR=" + str(install_root or APP_ROOT)]
         if not no_launch:
             arguments.append("/RESTARTAPP=1")
         result = subprocess.run(arguments, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

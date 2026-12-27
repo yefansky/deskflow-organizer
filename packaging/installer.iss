@@ -9,6 +9,7 @@ AppPublisher=yefansky
 DefaultDirName={localappdata}\Programs\DeskflowOrganizer
 DefaultGroupName=DESKFLOW
 PrivilegesRequired=lowest
+RedirectionGuard=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist\installer
